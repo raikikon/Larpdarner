@@ -70,9 +70,7 @@ static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 /// `LARP_MOUSE_CAMERA=direct`, with mouse and keyboard on.
 static WANTED: LazyLock<bool> = LazyLock::new(|| {
-    mouse::mnk_enabled()
-        && std::env::var("LARP_MOUSE_CAMERA")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "direct" | "1" | "native"))
+    mouse::mnk_enabled() && mouse::direct_camera_wanted()
 });
 /// Radians per count at `sensitivity = 1.0` (`LARP_MOUSE_CAMERA_SENS`).
 static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {

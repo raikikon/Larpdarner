@@ -65,23 +65,29 @@ const SENS_STEPS: &[f32] = &[
 ];
 
 /// Rows of the `Controls` tab: MnK options, rebindable actions, and Reset.
-#[derive(Clone, Copy, Debug)]
-enum ControlRow {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ControlRow {
     Enabled,
     Sensitivity,
     InvertY,
     WheelInvert,
+    BindingsOnly,
+    DirectCamera,
+    KeyboardDriving,
     VehicleAutoCenter,
     Bind(usize),
     ResetDefaults,
 }
 
-fn control_rows() -> Vec<ControlRow> {
+pub(super) fn control_rows() -> Vec<ControlRow> {
     let mut rows = vec![
         ControlRow::Enabled,
         ControlRow::Sensitivity,
         ControlRow::InvertY,
         ControlRow::WheelInvert,
+        ControlRow::BindingsOnly,
+        ControlRow::DirectCamera,
+        ControlRow::KeyboardDriving,
         ControlRow::VehicleAutoCenter,
     ];
     for i in 0..mouse::CONTROLS.len() {
@@ -101,6 +107,8 @@ struct Rebind {
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
+    /// Refresh live frame rates even when no navigation key is pressed.
+    refreshed: Option<Instant>,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
     cursor: [usize; PAGE_COUNT],
@@ -261,6 +269,9 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     let Some(s) = guard.as_mut() else {
         return false;
     };
+    if s.menu.open && s.menu.refreshed.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+        show(s);
+    }
     // While listening for a keybind press, capture the next keyboard key.
     if s.menu.open
         && let Some(mut rb) = s.menu.rebind
@@ -476,21 +487,25 @@ fn act_on(s: &mut State, act: u32) {
     keep_cursor_in_view(s);
 }
 
-fn control_choice_count(row: ControlRow) -> usize {
+pub(super) fn control_choice_count(row: ControlRow) -> usize {
     match row {
-        ControlRow::Enabled | ControlRow::InvertY | ControlRow::WheelInvert => 2,
-        ControlRow::VehicleAutoCenter | ControlRow::ResetDefaults => 3,
+        ControlRow::Enabled | ControlRow::InvertY | ControlRow::WheelInvert | ControlRow::BindingsOnly | ControlRow::DirectCamera | ControlRow::KeyboardDriving => 2,
+        ControlRow::VehicleAutoCenter => 3,
+        ControlRow::ResetDefaults => 4,
         ControlRow::Sensitivity => SENS_STEPS.len(),
         ControlRow::Bind(_) => 0,
     }
 }
 
-fn control_current_edit_idx(row: ControlRow) -> usize {
+pub(super) fn control_current_edit_idx(row: ControlRow) -> usize {
     match row {
         ControlRow::Enabled => usize::from(mouse::live_enabled()),
         ControlRow::Sensitivity => nearest_sens_idx(mouse::look_sensitivity()),
         ControlRow::InvertY => usize::from(mouse::look_invert_y()),
         ControlRow::WheelInvert => usize::from(mouse::wheel_invert()),
+        ControlRow::BindingsOnly => usize::from(mouse::bindings_only()),
+        ControlRow::DirectCamera => usize::from(mouse::direct_camera_wanted()),
+        ControlRow::KeyboardDriving => usize::from(mouse::keyboard_driving_wanted()),
         ControlRow::VehicleAutoCenter => match mouse::vehicle_auto_center_mode() {
             mouse::AutoCenterMode::Off => 0,
             mouse::AutoCenterMode::Auto => 1,
@@ -501,9 +516,9 @@ fn control_current_edit_idx(row: ControlRow) -> usize {
     }
 }
 
-fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
+pub(super) fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
     match row {
-        ControlRow::Enabled | ControlRow::InvertY | ControlRow::WheelInvert => {
+        ControlRow::Enabled | ControlRow::InvertY | ControlRow::WheelInvert | ControlRow::BindingsOnly | ControlRow::DirectCamera | ControlRow::KeyboardDriving => {
             if idx == 0 {
                 "off".to_owned()
             } else {
@@ -519,14 +534,18 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
         ControlRow::ResetDefaults => match idx {
             1 => "Standard (GTA)".to_owned(),
             2 => "Standard FPS".to_owned(),
+            3 => "Darner (keep sensitivity)".to_owned(),
             _ => "cancel".to_owned(),
         },
         ControlRow::Bind(_) => String::new(),
     }
 }
 
-fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
+pub(super) fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
     let res = match row {
+        ControlRow::BindingsOnly => mouse::set_bindings_only(idx != 0).map(|_| "Bindings only updated live.".to_owned()),
+        ControlRow::DirectCamera => mouse::set_direct_camera(idx != 0).map(|_| "Direct mouse camera saved; restart the game to apply.".into()),
+        ControlRow::KeyboardDriving => mouse::set_keyboard_driving(idx != 0).map(|_| "Keyboard driving saved; restart the game to apply.".into()),
         ControlRow::Enabled => {
             let on = idx != 0;
             mouse::set_live_enabled(on).map(|p| {
@@ -581,6 +600,7 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
             })
         }
         ControlRow::ResetDefaults => match idx {
+            3 => mouse::apply_darner_preset().map(|_| "Darner bindings applied; sensitivity and camera settings kept.".to_owned()),
             1 => mouse::reset_defaults().map(|p| {
                 format!(
                     "Reset all controls to GTA Standard PC defaults ({}).",
@@ -608,6 +628,16 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
             ));
         }
     }
+}
+
+pub(super) fn rebinding(s: &State, index: usize) -> bool {
+    s.menu.rebind.is_some_and(|r| r.control_idx == index)
+}
+
+pub(super) fn begin_rebind(s: &mut State, control_idx: usize) {
+    mouse::set_capturing_rebind(true);
+    s.menu.rebind = Some(Rebind { control_idx, wait_release: true });
+    s.menu.note = Some("Press a key, Mouse1-5 or wheel direction (Esc cancels, Del clears).".into());
 }
 
 fn act_on_controls(s: &mut State, act: u32) {
@@ -647,14 +677,7 @@ fn act_on_controls(s: &mut State, act: u32) {
                 );
             }
             ControlRow::Bind(control_idx) => {
-                mouse::set_capturing_rebind(true);
-                s.menu.rebind = Some(Rebind {
-                    control_idx,
-                    wait_release: true,
-                });
-                s.menu.note = Some(
-                    "Press any keyboard key or Mouse3/4/5 (Esc cancels, Del clears).".to_owned(),
-                );
+                begin_rebind(s, control_idx);
             }
             _ => {
                 s.menu.edit = Some(control_current_edit_idx(cur));
@@ -824,9 +847,21 @@ fn title_row(page: usize) -> Row {
     row(Band::Title, title)
 }
 
-fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'static str) {
+pub(super) fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'static str) {
     let on_off = |v: bool| if v { "on".to_owned() } else { "off".to_owned() };
     match item {
+        ControlRow::DirectCamera => (
+            "Direct mouse camera", on_off(mouse::direct_camera_wanted()), "restart",
+            "Darner-style 1:1 camera aiming. Off uses the right stick. Restart to apply; sensitivity is kept.",
+        ),
+        ControlRow::KeyboardDriving => (
+            "Keyboard driving", on_off(mouse::keyboard_driving_wanted()), "restart",
+            "W/S accelerate and brake in ground vehicles; Shift/Ctrl lean. Restart to apply. Bindings only preserves your mouse assignments.",
+        ),
+        ControlRow::BindingsOnly => (
+            "Bindings only", on_off(mouse::bindings_only()), "now",
+            "Use only configured bindings. Disable implicit mouse actions, number-key D-pad shortcuts and extra confirm/cancel keys.",
+        ),
         ControlRow::Enabled => (
             "Mouse & keyboard",
             on_off(mouse::live_enabled()),
@@ -877,7 +912,7 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
             "Reset / Preset",
             "choose...".to_owned(),
             "action",
-            "Reset to GTA Standard PC defaults or apply Standard FPS preset (crouch=Shift, sprint=Ctrl).",
+            "Choose GTA defaults, Standard FPS, or Darner bindings. Darner keeps sensitivity, inversion and camera settings.",
         ),
     }
 }
@@ -888,6 +923,7 @@ fn show_controls(s: &State) {
     let top = s.menu.top[TAB_CONTROLS];
     let mut rows = Vec::new();
     rows.push(title_row(TAB_CONTROLS));
+    rows.push(frame_rates_row());
     rows.push(row(
         Band::Plain,
         vec![
@@ -950,7 +986,7 @@ fn show_controls(s: &State) {
     }
 
     let effect_text = if s.menu.rebind.is_some() {
-        "Press any keyboard key or Mouse3/4/5 to bind. Esc cancels; Delete clears the binding.".to_owned()
+        "Press any key, Mouse1-5 or wheel direction. Esc cancels; Delete clears the binding.".to_owned()
     } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
         format!(
             "Default: {}. Applies immediately and updates controls.ini (keycap prompts update on restart).",
@@ -998,7 +1034,7 @@ fn show_controls(s: &State) {
     rows.push(row(Band::Plain, vec![span(1, status, Tone::Later)]));
     rows.push(rule());
     let hints = if s.menu.rebind.is_some() {
-        "Press new key/Mouse3-5   Esc cancel   Delete clear"
+        "Press key/Mouse1-5/wheel   Esc cancel   Delete clear"
     } else if s.menu.edit.is_some() {
         "Left/Right choose   A/Enter set   B/Esc cancel"
     } else {
@@ -1013,11 +1049,16 @@ fn show_controls(s: &State) {
 
 /// The menu as it stands, shown from the next present: the new look, or
 /// the classic panel if it is chosen or the new look cannot be painted.
-fn show(s: &State) {
+fn show(s: &mut State) {
+    s.menu.refreshed = Some(Instant::now());
     if !classic(s) && super::look::show(s) {
         return;
     }
     show_classic(s);
+}
+
+fn frame_rates_row() -> Row {
+    row(Band::Plain, vec![span(1, larp_gpu::frame_stats::menu_text(), Tone::Value)])
 }
 
 /// The classic panel for the menu as it stands.
@@ -1032,6 +1073,7 @@ fn show_classic(s: &State) {
     let top = s.menu.top[page];
     let mut rows = Vec::new();
     rows.push(title_row(page));
+    rows.push(frame_rates_row());
     let about_page = match page {
         TAB_PICTURE => larp_core::i18n::text("menu.page_about.picture"),
         _ => larp_core::i18n::text("menu.page_about.untested"),

@@ -96,6 +96,8 @@
     "look.start.wheel_invert.about": "The wheel scrolls the other way.",
     "look.start.wheel_invert.label": "Invert mouse wheel",
     "look.tab.controls": "Controls",
+    "look.tab.bindings": "Key bindings",
+    "look.section.bindings": "Keyboard and mouse",
     "look.tab.display": "Display",
     "look.tab.frames": "Frames",
     "look.tab.hud": "HUD and stats",

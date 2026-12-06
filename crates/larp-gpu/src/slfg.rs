@@ -763,21 +763,26 @@ unsafe extern "C" fn present_error(error: *const i32) {
 }
 
 /// After the present: what DLSS-G says it showed.
-pub(crate) fn after_present() {
+pub(crate) fn after_present() -> Option<u32> {
     if !live() {
-        return;
+        return None;
     }
-    let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) else { return };
     let on = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
-    if !on {
-        return;
-    }
+    let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) else {
+        return if on { None } else { Some(1) };
+    };
     let mut state = abi::DlssgState::default();
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     // SAFETY: a structure to fill, no options.
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
+    // Drain the interval counter while off as well, so enabling FG cannot
+    // fold all the preceding menu/load presents into its first FPS sample.
+    if !on {
+        FG_PER.store(1, Relaxed);
+        return Some(1);
+    }
     if code != 0 {
-        return;
+        return None;
     }
     FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
@@ -788,6 +793,7 @@ pub(crate) fn after_present() {
             "Streamline: DLSS Frame Generation status changed (0 ok, 1 output too small, 2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 back buffer index not asked)"
         );
     }
+    Some(state.num_frames_actually_presented)
 }
 
 /// Before the swap chain's buffers are made again: frame generation off

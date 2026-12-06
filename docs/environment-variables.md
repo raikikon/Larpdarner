@@ -1,5 +1,13 @@
 # CLI Commands & Environment Variables Reference
 
+The **F10** menu shows live **Real**, **Generated**, and **Output** FPS in both
+menu styles, refreshed once a second. Real counts the title's frames; Output
+counts successful presentations, using Streamline's reported presentation count
+when DLSS-G owns the swap chain. Generated is the extra output above the real
+frame count over the same sample. These are runtime presentation rates, not a
+monitor scanout measurement. `--` means the sample is warming up, stale, or the
+backend could not report it. Selecting 4x alone does not make the counter show 4x.
+
 ---
 
 ## 1. CLI Subcommands (`larp.exe`)

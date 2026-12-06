@@ -39,6 +39,8 @@ pub(super) struct Place {
 /// A row of a tab: an option (an index into the state's) or the menu's style.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Item {
+    Bindings,
+    Control(menu::ControlRow),
     Opt(usize),
     Style,
     Console,
@@ -79,6 +81,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.controls",
         &[
+            ("look.section.bindings", &["*bindings"]),
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
             ("look.section.pad", &["+prompts", "+ds_triggers"]),
@@ -146,6 +149,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                     items: keys
                         .iter()
                         .filter_map(|&k| {
+                            if k == "*bindings" { return Some(Item::Bindings); }
                             if k == "*style" {
                                 return Some(Item::Style);
                             }
@@ -176,6 +180,33 @@ fn tabs(s: &State) -> Vec<Tab> {
                 .collect(),
         })
         .collect();
+    // Share the live control editor with the classic menu; file-only edits
+    // here would otherwise be overwritten by its cached controls.ini state.
+    if let Some(tab) = tabs.iter_mut().find(|t| t.name == "look.tab.controls") {
+        for item in tab.sections.iter_mut().flat_map(|s| &mut s.items) {
+            if let Item::Start(i) = *item {
+                let row = match super::extra::STARTS[i].key {
+                    "sensitivity" => Some(menu::ControlRow::Sensitivity),
+                    "invert_y" => Some(menu::ControlRow::InvertY),
+                    "wheel_invert" => Some(menu::ControlRow::WheelInvert),
+                    "vehicle_auto_center" => Some(menu::ControlRow::VehicleAutoCenter),
+                    _ => None,
+                };
+                if let Some(row) = row { *item = Item::Control(row); }
+            }
+        }
+        tab.sections.push(Section {
+            title: "look.section.mouse",
+            items: [menu::ControlRow::Enabled, menu::ControlRow::BindingsOnly, menu::ControlRow::DirectCamera, menu::ControlRow::KeyboardDriving].into_iter().map(Item::Control).collect(),
+        });
+    }
+    tabs.push(Tab {
+        name: "look.tab.bindings",
+        sections: vec![Section {
+            title: "look.section.bindings",
+            items: menu::control_rows().into_iter().filter(|row| matches!(row, menu::ControlRow::Bind(_) | menu::ControlRow::ResetDefaults)).map(Item::Control).collect(),
+        }],
+    });
     // Tested options this layout does not name: under "Other" in the first tab.
     let other: Vec<Item> = (0..s.opts.len())
         .filter(|&o| !placed[o] && s.opts[o].def.page == Page::Picture)
@@ -211,6 +242,7 @@ fn t(key: &str) -> &str {
 /// the help lists them; none for a row whose value is not chosen here.
 fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     match *item {
+        Item::Control(row) if menu::control_choice_count(row) > 0 => Some((menu::control_choice_count(row), menu::control_current_edit_idx(row))),
         Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
         Item::Style => Some((2, usize::from(menu::classic(s)))),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
@@ -228,6 +260,8 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
 /// The row given its value `to`, an index as [`values_of`] counts.
 fn set_to(s: &mut State, item: Item, to: usize) {
     match item {
+        Item::Bindings => {},
+        Item::Control(row) => menu::apply_control_edit(s, row, to),
         Item::Opt(o) => {
             if menu::index(s.opts[o].wanted) != to {
                 menu::change(s, o, menu::pick(to));
@@ -324,6 +358,26 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     } else if act & (LEFT | RIGHT | CONFIRM | RESET) != 0 {
         let back = act & LEFT != 0;
         match list.get(at) {
+            Some(Item::Bindings) => {
+                if act & CONFIRM != 0 {
+                    if let Some(tab) = tabs.iter().position(|t| t.name == "look.tab.bindings") {
+                        s.menu.look.tab = tab;
+                    }
+                }
+            }
+            Some(&Item::Control(menu::ControlRow::Bind(i))) => {
+                if act & CONFIRM != 0 { menu::begin_rebind(s, i); }
+            }
+            Some(Item::Control(menu::ControlRow::ResetDefaults)) => {
+                // Presets require an explicit choice and confirmation.
+                if act & RESET == 0 { s.menu.look.choosing = Some(0); }
+            }
+            Some(&Item::Control(row)) => {
+                let n = menu::control_choice_count(row);
+                let now = menu::control_current_edit_idx(row);
+                let to = if act & RESET != 0 { now } else if back { (now + n - 1) % n } else { (now + 1) % n };
+                menu::apply_control_edit(s, row, to);
+            }
             Some(Item::Restart) => {
                 if act & CONFIRM != 0 {
                     if !armed {
@@ -424,6 +478,7 @@ enum Line {
 struct View {
     chinese: bool,
     title: String,
+    frame_rates: String,
     tabs: Vec<String>,
     tab: usize,
     lines: Vec<Line>,
@@ -498,6 +553,15 @@ fn view(s: &State) -> View {
             }
             n += 1;
             lines.push(match *item {
+                Item::Bindings => Line::Row {
+                    label: t("look.tab.bindings").into(), value: "Open".into(), values: vec!["Open".into()], control: Control::Choice, dim: false, pending: false,
+                },
+                Item::Control(row) => {
+                    let (label, value, _, _) = menu::control_row_info(row);
+                    let listening = match row { menu::ControlRow::Bind(i) => menu::rebinding(s, i), _ => false };
+                    let values = (0..menu::control_choice_count(row)).map(|i| menu::control_edit_choice_text(row, i)).collect::<Vec<_>>();
+                    Line::Row { label: label.into(), value: if listening { "Press key / mouse / wheel...".into() } else { value }, values, control: Control::Choice, dim: false, pending: false }
+                },
                 Item::Style => Line::Row {
                     label: t("look.menu_style.label").to_owned(),
                     value: style_words[usize::from(menu::classic(s))].clone(),
@@ -612,6 +676,19 @@ fn view(s: &State) -> View {
             vec![(style_words[0].clone(), !menu::classic(s)), (style_words[1].clone(), menu::classic(s))],
             Vec::new(),
         ),
+        Some(Item::Bindings) => (
+            t("look.tab.bindings").into(), "Bind keyboard keys, Mouse1-5 and wheel directions to Xbox buttons, triggers and sticks. Changes are saved immediately.".into(), Vec::new(), Vec::new(),
+        ),
+        Some(&Item::Control(row)) => {
+            let (label, _, when, about) = menu::control_row_info(row);
+            let current = menu::control_current_edit_idx(row);
+            let options = (0..menu::control_choice_count(row)).map(|i| (menu::control_edit_choice_text(row, i), i == current)).collect();
+            let note = if matches!(row, menu::ControlRow::Bind(_)) {
+                "Enter: rebind. Press a key, Mouse1-5 or wheel. Esc: cancel. Delete: unbind. Keycap changes appear after restart."
+            } else if when == "restart" { "Saved for the next launch. Restart the game to apply." }
+            else { "Changes apply immediately and are saved to controls.ini." };
+            (label.into(), about.into(), options, vec![note.into()])
+        },
         Some(Item::Restart) => (
             t("look.restart.label").to_owned(),
             t("look.restart.about").to_owned(),
@@ -735,6 +812,7 @@ fn view(s: &State) -> View {
     View {
         chinese,
         title: t("look.title").to_owned(),
+        frame_rates: larp_gpu::frame_stats::menu_text(),
         tabs: tabs.iter().map(|t_| upper(t(t_.name), chinese)).collect(),
         tab,
         lines,
@@ -1355,6 +1433,9 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 
     // The title and the tabs.
     c.text(geo.x(33.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(37.0), 400), WHITE);
+    let rate_font = (BODY_FACE, geo.px(20.0), 400);
+    let rates = c.fitted(&v.frame_rates, rate_font, geo.s(840.0));
+    c.text(geo.x(1044.0), geo.y(45.0), &rates, rate_font, IVORY);
     // As Darner's tab bar: a narrow strip over the list's width, each tab a light see-through
     // block as wide as its name, slanted at both sides, the tab shown white with dark letters.
     // What does not fit is hidden, faded out where it begins; the strip slides so the tab shown
@@ -1634,6 +1715,7 @@ mod tests {
         View {
             chinese: false,
             title: "LARP SETTINGS".into(),
+            frame_rates: "Real: 60.0 FPS | Generated: 180.0 FPS | Output: 240.0 FPS".into(),
             tabs: (0..7).map(|i| format!("TAB NUMBER {i}")).collect(),
             tab: 5,
             lines: vec![Line::Heading("H".into()), row("one", Control::Choice), row("two", Control::Switch(true))],
@@ -1669,6 +1751,40 @@ mod tests {
         // The background is see-through.
         let (_, _, px) = paint(&sample(false), 1280, 720).unwrap();
         assert!(px.iter().any(|p| p[3] == 204));
+    }
+
+    #[test]
+    fn binding_editor_navigation_and_picture() {
+        let mut s = State {
+            path: std::env::temp_dir().join("larp-controls-ui-test/settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(), menu: menu::Menu::default(), manager: None, live: false, applied: false,
+        };
+        let all = tabs(&s);
+        let controls = all.iter().position(|t| t.name == "look.tab.controls").unwrap();
+        let bindings = all.iter().position(|t| t.name == "look.tab.bindings").unwrap();
+        s.menu.look.tab = controls;
+        s.menu.look.row.resize(all.len(), 0);
+        s.menu.look.row[controls] = rows(&all[controls]).iter().position(|i| *i == Item::Bindings).unwrap();
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.menu.look.tab, bindings);
+        act_on(&mut s, CONFIRM);
+        assert!(menu::rebinding(&s, 0));
+        let v = view(&s);
+        assert!(v.lines.iter().any(|l| matches!(l, Line::Row { value, .. } if value.contains("Press key"))));
+        let (w, h, pixels) = paint(&v, 1920, 1080).unwrap();
+        if let Some(path) = std::env::var_os("LARP_BINDINGS_SHOT") {
+            let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+            for p in pixels { ppm.extend_from_slice(&p[..3]); }
+            std::fs::write(path, ppm).unwrap();
+        }
+        menu::close(&mut s);
+        let preset = rows(&all[bindings]).iter().position(|i| *i == Item::Control(menu::ControlRow::ResetDefaults)).unwrap();
+        s.menu.look.row[bindings] = preset;
+        act_on(&mut s, RIGHT);
+        assert_eq!(s.menu.look.choosing, Some(0), "arrows must not immediately reset user bindings");
+        act_on(&mut s, BACK);
+        assert!(s.menu.look.choosing.is_none());
     }
 
     /// A picture of the look in `LARP_MENU_SHOT` (a .ppm file), to compare with Darner's.

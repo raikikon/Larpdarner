@@ -12779,6 +12779,7 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
+        crate::frame_stats::rendered();
         let now = std::time::Instant::now();
         if let Some(before) = self.presented.replace(now) {
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
@@ -13355,9 +13356,13 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
-                presented(p.swap_chain.Present(0, present_flags()));
+                let result = p.swap_chain.Present(0, present_flags());
+                presented(result);
                 if streamline {
-                    crate::slfg::after_present();
+                    let output = crate::slfg::after_present();
+                    crate::frame_stats::output(if result.0 == 0 { output } else { None });
+                } else {
+                    crate::frame_stats::output(Some(u32::from(result.0 == 0)));
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());

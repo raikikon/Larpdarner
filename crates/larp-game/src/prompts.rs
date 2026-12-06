@@ -179,6 +179,8 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
         0x04 => "MMB",
         0x05 => "M4",
         0x06 => "M5",
+        0x0E => "Wh+",
+        0x0F => "Wh-",
         VK_BACK => "\u{232B}",
         VK_TAB => "Tab",
         VK_RETURN => "\u{21B5}",
@@ -1054,13 +1056,17 @@ mod tests {
     fn bound_keys_name_each_control_by_its_first_key_with_a_label() {
         use super::labels_for;
         let bound = vec![
-            (PadControl::A, vec![0x0E, 0x10, 0x0D]),
+            (PadControl::A, vec![0xFF, 0x10, 0x0D]),
             (PadControl::RightTrigger, vec![0x01]),
+            (PadControl::LeftShoulder, vec![0x0E]),
+            (PadControl::RightShoulder, vec![0x0F]),
             (PadControl::X, vec![0x20]),
             (PadControl::Y, vec![b'5']),
         ];
         assert_eq!(labels_for(Some(&bound), &[PadControl::A]), Some(vec!["Shift"]));
         assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger]), Some(vec!["LMB"]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::LeftShoulder]), Some(vec!["Wh+"]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::RightShoulder]), Some(vec!["Wh-"]));
         assert_eq!(labels_for(Some(&bound), &[PadControl::X, PadControl::Y]), Some(vec!["Space", "5"]));
         // Not bound (the right stick is the mouse): the gamepad picture stays.
         assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickUp]), None);

@@ -1,3 +1,80 @@
+# Larpdarner
+
+Darner-style keyboard and mouse controls and live frame-generation counters for
+[larp](https://github.com/gamingwithhomie/larp). This fork builds on upstream
+commit `459db13` and adapts control behavior from
+[Darner](https://git.gtahub.st/TrustNo1/Darner) (GPL-3.0-or-later).
+
+## Gameplay video
+
+[**Watch / download: Larp + Frame Gen + Controls.mp4**](https://github.com/raikikon/Larpdarner/raw/refs/heads/main/Larp%20%2B%20Frame%20Gen%20%2B%20Controls.mp4)
+
+The supplied gameplay recording is included in this repository. If GitHub does
+not play it inline, open the link above in your browser or download the MP4.
+
+## Changes in Larpdarner
+
+- **F10 → Controls → Key bindings:** assign keyboard keys, Mouse1–5 and wheel
+  directions to Xbox controller actions. Enter starts rebinding, Esc cancels,
+  and Delete clears a binding. The classic menu has the same editor in Controls.
+- **Darner preset:** select **Reset / Preset → Darner (keep sensitivity)** to
+  apply Darner's bindings while retaining sensitivity, inversion and camera
+  settings. Existing settings are preserved until you choose a preset.
+- **Input options:** bindings-only mode, configurable right-stick directions,
+  direct mouse camera and keyboard driving. Camera and driving changes require
+  a restart. Keyboard/mouse prompt labels include wheel bindings.
+- **F10 performance counters:** Real FPS, Generated FPS and Output FPS refresh
+  once a second. They use observed presentation counts; unavailable data shows
+  `--`. Selecting 4× does not by itself prove that frames are being generated.
+
+See [controls and input](docs/controls-and-input.md) and the
+[FPS / environment reference](docs/environment-variables.md).
+
+## Build and run this fork
+
+On Windows with the upstream Rust/C++ build prerequisites installed:
+
+```powershell
+git clone https://github.com/raikikon/Larpdarner.git
+cd Larpdarner
+cargo build --release --locked -p larp
+```
+
+Close the game, back up the existing `Larp\bin\larp.exe`, then copy
+`target\release\larp.exe` there in a configured upstream FULL runtime package.
+Keep your existing `controls.ini`, `settings.ini`, game path and saves. Run the
+package's normal launcher. Upstream release links below provide the base
+runtime; their executables do not include this fork's changes.
+
+For the DLSS 4× configuration used during this work, put these settings in
+`Larp\bin\launch.ps1` **after** its environment-reset line and before the game
+starts (the launcher normally defines `$bin` as its own folder):
+
+```powershell
+$env:LARP_FRAME_GENERATOR = 'dlss'
+$env:LARP_FRAME_GENERATION = '4'
+$env:LARP_FG_BACKEND = 'streamline'
+$env:LARP_DLSS_PATH = Join-Path $bin 'dlss'
+$env:LARP_STREAMLINE_DIR = Join-Path $bin 'streamline'
+$env:LARP_MFG_UNLOCKER = '1'
+$env:LARP_MFG_UNLOCKER_DLL = Join-Path $bin 'winmm.dll'
+$env:LARP_LANGUAGE = 'en'
+```
+
+This requires the corresponding DLSS, Streamline and MFG Unlocker runtime
+libraries and compatible hardware/drivers. Check the F10 counters and runtime
+log for actual generation. Automated validation covered the release build,
+83 passing HLE tests (4 ignored), 60 prompt tests and the FPS meter tests;
+live gameplay and sustained 4× generation were not independently verified.
+
+## Upstream documentation and credits
+
+The original larp documentation follows. Its releases, community channels and
+mirror links refer to the upstream project. The original license and credits
+are retained; Darner adaptations are also attributed in their source files.
+
+---
+
 # larp (Community Enhanced Fork)
 
 A modified version of [VIctory](https://github.com/Marvisak/VIctory), a

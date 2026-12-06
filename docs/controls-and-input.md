@@ -45,6 +45,35 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 Both need build 1.0.2.1 (checked at start) and change nothing when left off.
 
 ### Customizing Keybinds & Sensitivity (`controls.ini`)
+
+The F10 menu now has **Controls → Key bindings** in the new menu style;
+the classic style lists the same bindings under **Controls**. Select an action,
+press Enter, then press a keyboard key, Mouse1–5, WheelUp or WheelDown. Esc
+cancels and Delete clears it. Bindings apply immediately and save to the active
+`controls.ini`; in-game keycap prompts refresh on restart.
+
+**Bindings only** disables implicit mouse and extra keyboard shortcuts, so only
+the configured actions run. Mouse1/2 assigned to another action also stop their
+implicit fire/aim action. Triggers, movement and right-stick directions accept
+comma-separated keys in the file, such as `LT = Z, Mouse2` or `LookUp = I, Up`.
+Wheel bindings use 70 ms presses separated by 40 ms, including fractional-notch
+accumulation. The map keeps its own mouse navigation while open.
+
+**Reset / Preset → Darner (keep sensitivity)** applies Darner's distributed
+`bindings.ini` mapping, including Shift/Enter = A, R/Backspace = B, Space = X,
+F = Y, Tab = LB, Q = RB, Ctrl = LS, Mouse3 = RS, and Mouse1/2 = RT/LT.
+It preserves sensitivity, inversion, camera settings and unrelated INI entries.
+This is an explicit preset choice; upgrading does not replace existing bindings.
+
+**Direct mouse camera** selects the existing Darner-derived 1:1 camera hook;
+**Keyboard driving** enables the existing vehicle input path. Both are saved in
+`controls.ini` and require restarting. F6 remains larp's capture toggle and F10
+opens settings. The FPS counters remain at the top of the menu.
+
+Wheel handling and binding behavior were adapted from
+[Darner](https://git.gtahub.st/TrustNo1/Darner), revision
+`33ff92cc441cd04c5657cda07d37f7d503b35647` (GPL-3.0-or-later).
+
 `controls.ini` is **optional** (defaults work automatically without creating it). To customize bindings or sensitivity:
 1. Copy [`docs/controls.example.ini`](controls.example.ini) into your main **`Larp\`** folder and rename it to **`controls.ini`** (next to `options.ini`).
 2. Edit any key or sensitivity value and restart the game.

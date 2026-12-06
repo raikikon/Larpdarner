@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
+mod wheel;
+static WHEEL_KEYS: Mutex<Option<wheel::Wheel>> = Mutex::new(None);
 
 use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK,
@@ -292,15 +294,15 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta {
         key: "shoot_key",
         aliases: &["rt"],
-        label: "Shoot fallback (RT)",
-        about: "Keyboard fallback for Right Trigger (LMB always fires/accelerates).",
+        label: "Right trigger (RT / Shoot)",
+        about: "Bind RT to a key, mouse button or wheel. Implicit LMB is disabled when claimed by another action or with Bindings only.",
         default_text: "X",
     },
     ControlMeta {
         key: "aim_key",
         aliases: &["lt"],
-        label: "Aim fallback (LT)",
-        about: "Keyboard fallback for Left Trigger (RMB always aims/brakes).",
+        label: "Left trigger (LT / Aim)",
+        about: "Bind LT to a key, mouse button or wheel. Implicit RMB is disabled when claimed by another action or with Bindings only.",
         default_text: "Z",
     },
     ControlMeta {
@@ -317,6 +319,10 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         about: "Hold under LARP_MOUSE_CAMERA=direct to steer the 360-degree Right Stick with mouse (minigames).",
         default_text: "Alt",
     },
+    ControlMeta { key: "look_up", aliases: &["lookup"], label: "Right stick Up", about: "Hold the right stick up (minigames, fishing and carjacking).", default_text: "I" },
+    ControlMeta { key: "look_down", aliases: &["lookdown"], label: "Right stick Down", about: "Hold the right stick down.", default_text: "K" },
+    ControlMeta { key: "look_left", aliases: &["lookleft"], label: "Right stick Left", about: "Hold the right stick left.", default_text: "J" },
+    ControlMeta { key: "look_right", aliases: &["lookright"], label: "Right stick Right", about: "Hold the right stick right.", default_text: "L" },
 ];
 
 const MB_LEFT: u32 = 1 << 0;
@@ -330,18 +336,37 @@ struct Bindings {
     buttons: Vec<(u8, u32)>,
     /// Keys or side mouse buttons that press LS + RS simultaneously (Focus / Special).
     focus_vks: Vec<u8>,
-    left_trigger_vk: u8,
-    right_trigger_vk: u8,
-    move_up: u8,
-    move_down: u8,
-    move_left: u8,
-    move_right: u8,
+    left_trigger_vk: Vec<u8>,
+    right_trigger_vk: Vec<u8>,
+    move_up: Vec<u8>,
+    move_down: Vec<u8>,
+    move_left: Vec<u8>,
+    move_right: Vec<u8>,
+    look: [Vec<u8>; 4], // Up, Down, Left, Right
+    bindings_only: bool,
     /// Vehicle handbrake key when `keyboard_driving = 1` (default Space -> Xbox A,
     /// yielding back to Xbox X in Cinematic Camera so holding Space enables Auto Drive).
     handbrake_vk: u8,
     /// Modifier held under `LARP_MOUSE_CAMERA=direct` to steer the analog Right Stick
     /// with the mouse (carjacking, lockpicking, fishing; default Alt).
     right_stick_mouse_vk: u8,
+}
+
+impl Bindings {
+    fn claims(&self, vk: u8) -> bool {
+        self.buttons.iter().any(|&(key, _)| key == vk)
+            || self.focus_vks.contains(&vk)
+            || [&self.left_trigger_vk, &self.right_trigger_vk, &self.move_up, &self.move_down, &self.move_left, &self.move_right].iter().any(|keys| keys.contains(&vk))
+            || self.look.iter().any(|keys| keys.contains(&vk))
+            || self.right_stick_mouse_vk == vk
+    }
+
+    fn trigger(&self, keys: &[KeyState], mb: u32, bound: &[u8], fallback: u8) -> f32 {
+        let pressed = bound.iter().any(|&vk| bound_vk_held(keys, mb, vk))
+            || (!self.bindings_only && !bound.is_empty() && !bound.iter().any(|&vk| is_mouse_vk(vk))
+                && !self.claims(fallback) && bound_vk_held(keys, mb, fallback));
+        f32::from(pressed)
+    }
 }
 
 fn parse_vk(name: &str) -> Option<u8> {
@@ -363,6 +388,8 @@ fn parse_vk(name: &str) -> Option<u8> {
         "MOUSE3" | "MMB" => Some(0x04),
         "MOUSE4" | "XBUTTON1" => Some(0x05),
         "MOUSE5" | "XBUTTON2" => Some(0x06),
+        "WHEELUP" => Some(wheel::UP),
+        "WHEELDOWN" => Some(wheel::DOWN),
         "SPACE" | "SPACEBAR" => Some(0x20),
         "SHIFT" => Some(0x10),
         "LSHIFT" | "LEFT_SHIFT" | "LEFTSHIFT" => Some(0xA0),
@@ -435,6 +462,8 @@ fn vk_name(vk: u8) -> String {
         0x04 => "Mouse3".to_owned(),
         0x05 => "Mouse4".to_owned(),
         0x06 => "Mouse5".to_owned(),
+        wheel::UP => "WheelUp".to_owned(),
+        wheel::DOWN => "WheelDown".to_owned(),
         0x20 => "Space".to_owned(),
         0x10 => "Shift".to_owned(),
         0xA0 => "LShift".to_owned(),
@@ -551,6 +580,7 @@ fn default_controls_save_path() -> PathBuf {
 }
 
 fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
+    let bindings_only = custom.get("bindings_only").is_some_and(|v| matches!(v.as_str(), "1" | "on" | "true"));
     let key_for = |names: &[&str], default: u8| -> Vec<u8> {
         for &name in names {
             if let Some(raw) = custom.get(name) {
@@ -582,14 +612,14 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         }
     };
     push_bind(&["menu", "start"], 0x1B, MENU);
-    push_bind(&["pause"], b'P', MENU);
+    if !bindings_only { push_bind(&["pause"], b'P', MENU); }
     push_bind(&["view", "back", "select"], b'V', VIEW);
-    push_bind(&["map"], b'M', MENU);
+    if !bindings_only { push_bind(&["map"], b'M', MENU); }
     push_bind(&["a", "sprint"], 0x10, A);
-    push_bind(&["confirm"], 0x0D, A);
+    if !bindings_only { push_bind(&["confirm"], 0x0D, A); }
     push_bind(&["x", "jump", "melee"], 0x20, X);
     push_bind(&["b", "reload"], b'R', B);
-    push_bind(&["cancel"], 0x08, B);
+    if !bindings_only { push_bind(&["cancel"], 0x08, B); }
     push_bind(&["y", "enter_vehicle"], b'F', Y);
     push_bind(&["interact"], b'E', RIGHT);
     push_bind(&["lb", "weapon_wheel"], 0x09, LEFT_SHOULDER);
@@ -600,10 +630,9 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     push_bind(&["dpaddown", "dpad_down"], 0x28, DOWN);
     push_bind(&["dpadleft", "dpad_left"], 0x25, LEFT);
     push_bind(&["dpadright", "dpad_right"], 0x27, RIGHT);
-    buttons.push((b'1', UP));
-    buttons.push((b'2', DOWN));
-    buttons.push((b'3', LEFT));
-    buttons.push((b'4', RIGHT));
+    if !bindings_only {
+        buttons.extend([(b'1', UP), (b'2', DOWN), (b'3', LEFT), (b'4', RIGHT)]);
+    }
 
     let single_key = |names: &[&str], default: u8| -> u8 {
         for &name in names {
@@ -625,12 +654,14 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     Bindings {
         buttons,
         focus_vks: key_for(&["focus"], 0x14),
-        left_trigger_vk: single_key(&["lt", "aim_key"], b'Z'),
-        right_trigger_vk: single_key(&["rt", "shoot_key"], b'X'),
-        move_up: single_key(&["moveup", "move_up"], b'W'),
-        move_down: single_key(&["movedown", "move_down"], b'S'),
-        move_left: single_key(&["moveleft", "move_left"], b'A'),
-        move_right: single_key(&["moveright", "move_right"], b'D'),
+        left_trigger_vk: key_for(&["lt", "aim_key"], b'Z'),
+        right_trigger_vk: key_for(&["rt", "shoot_key"], b'X'),
+        move_up: key_for(&["moveup", "move_up"], b'W'),
+        move_down: key_for(&["movedown", "move_down"], b'S'),
+        move_left: key_for(&["moveleft", "move_left"], b'A'),
+        move_right: key_for(&["moveright", "move_right"], b'D'),
+        look: [key_for(&["lookup", "look_up"], b'I'), key_for(&["lookdown", "look_down"], b'K'), key_for(&["lookleft", "look_left"], b'J'), key_for(&["lookright", "look_right"], b'L')],
+        bindings_only,
         handbrake_vk: single_key(&["handbrake"], 0x20),
         right_stick_mouse_vk: single_key(&["rightstickmouse", "right_stick_mouse"], 0x12),
     }
@@ -877,6 +908,67 @@ pub(crate) fn live_enabled() -> bool {
     mnk_enabled()
 }
 
+pub(crate) fn bindings_only() -> bool { load_config().bindings_only }
+
+pub(crate) fn direct_camera_wanted() -> bool {
+    if let Ok(value) = std::env::var("LARP_MOUSE_CAMERA") {
+        return matches!(value.trim().to_ascii_lowercase().as_str(), "direct" | "1" | "native");
+    }
+    store().lock().unwrap_or_else(|e| e.into_inner()).entries.get("direct_camera").is_some_and(|v| matches!(v.as_str(), "1" | "on" | "true"))
+}
+
+pub(crate) fn set_direct_camera(on: bool) -> Result<PathBuf, String> {
+    if std::env::var_os("LARP_MOUSE_CAMERA").is_some() { return Err("fixed by LARP_MOUSE_CAMERA".into()); }
+    mutate_and_save(|s| {
+        let value = if on { "1" } else { "0" };
+        s.entries.insert("direct_camera".into(), value.into());
+        s.raw_text = upsert_ini_key(&s.raw_text, "direct_camera", &[], value);
+    })
+}
+
+pub(crate) fn set_keyboard_driving(on: bool) -> Result<PathBuf, String> {
+    mutate_and_save(|s| {
+        s.keyboard_driving = on;
+        let value = if on { "1" } else { "0" };
+        s.entries.insert("keyboard_driving".into(), value.into());
+        s.raw_text = upsert_ini_key(&s.raw_text, "keyboard_driving", &[], value);
+    })
+}
+
+pub(crate) fn set_bindings_only(on: bool) -> Result<PathBuf, String> {
+    mutate_and_save(|s| {
+        let value = if on { "1" } else { "0" };
+        s.entries.insert("bindings_only".into(), value.into());
+        s.raw_text = upsert_ini_key(&s.raw_text, "bindings_only", &[], value);
+    })
+}
+
+// Darner's distributed bindings.ini, adapted to larp's names and sensitivity
+// units. Only bindings change: existing camera/sensitivity settings are kept.
+fn darner_preset(text: &str) -> String {
+    let mut text = text.to_owned();
+    for meta in CONTROLS {
+        let value = match meta.key {
+            "sprint" => "Shift, Enter",
+            "reload" => "R, Backspace",
+            "look_behind" => "Mouse3",
+            "shoot_key" => "Mouse1",
+            "aim_key" => "Mouse2",
+            "look_up" | "look_down" | "look_left" | "look_right" | "interact" | "focus" => "none",
+            _ => meta.default_text,
+        };
+        text = upsert_ini_key(&text, meta.key, meta.aliases, value);
+    }
+    upsert_ini_key(&text, "bindings_only", &[], "1")
+}
+
+pub(crate) fn apply_darner_preset() -> Result<PathBuf, String> {
+    mutate_and_save(|s| {
+        s.raw_text = darner_preset(&s.raw_text);
+        s.entries = parse_ini_text(&s.raw_text);
+    })
+}
+
 pub(crate) fn set_live_enabled(on: bool) -> Result<PathBuf, String> {
     if controls_mode() == ControlsMode::Pad {
         return Err("fixed by LARP_CONTROLS=pad".to_owned());
@@ -1088,16 +1180,17 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         }
         first
     };
-    let one = |vk: u8| if vk != 0 { vec![vk] } else { Vec::new() };
-    let mouse_claimed = |vk: u8| {
-        cfg.buttons.iter().any(|&(k, _)| k == vk) || cfg.focus_vks.contains(&vk)
-    };
     let then_mouse = |first: Vec<u8>, vk: u8| -> Vec<u8> {
-        if mouse_claimed(vk) {
+        if cfg.bindings_only || cfg.claims(vk) {
             first
         } else {
             then(first, &[vk])
         }
+    };
+    let trigger_keys = |keys: &[u8], mouse: u8| -> Vec<u8> {
+        if !cfg.bindings_only && !keys.is_empty() && !keys.iter().any(|&vk| is_mouse_vk(vk)) && !cfg.claims(mouse) {
+            then(vec![mouse], keys)
+        } else { keys.to_vec() }
     };
     vec![
         (C::Menu, keys(MENU)),
@@ -1115,12 +1208,16 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         (C::LeftStick, keys(LEFT_STICK)),
         (C::RightStick, then_mouse(keys(RIGHT_STICK), VK_MBUTTON)),
         // The mouse buttons are the triggers first (`mnk_pad`): aim and shoot.
-        (C::LeftTrigger, then(vec![VK_RBUTTON], &[cfg.left_trigger_vk])),
-        (C::RightTrigger, then(vec![VK_LBUTTON], &[cfg.right_trigger_vk])),
-        (C::LeftStickUp, one(cfg.move_up)),
-        (C::LeftStickDown, one(cfg.move_down)),
-        (C::LeftStickLeft, one(cfg.move_left)),
-        (C::LeftStickRight, one(cfg.move_right)),
+        (C::LeftTrigger, trigger_keys(&cfg.left_trigger_vk, VK_RBUTTON)),
+        (C::RightTrigger, trigger_keys(&cfg.right_trigger_vk, VK_LBUTTON)),
+        (C::LeftStickUp, cfg.move_up.clone()),
+        (C::LeftStickDown, cfg.move_down.clone()),
+        (C::LeftStickLeft, cfg.move_left.clone()),
+        (C::LeftStickRight, cfg.move_right.clone()),
+        (C::RightStickUp, cfg.look[0].clone()),
+        (C::RightStickDown, cfg.look[1].clone()),
+        (C::RightStickLeft, cfg.look[2].clone()),
+        (C::RightStickRight, cfg.look[3].clone()),
     ]
 }
 
@@ -1132,6 +1229,7 @@ pub(super) fn discard_motion() {
     RAW_DX.store(0, Ordering::Relaxed);
     RAW_DY.store(0, Ordering::Relaxed);
     WHEEL_ACCUM.store(0, Ordering::Relaxed);
+    *WHEEL_KEYS.lock().unwrap_or_else(|e| e.into_inner()) = None;
     crate::mousehook::clear_motion();
     let mut f = LOOK_FILTER.lock().unwrap_or_else(|e| e.into_inner());
     f.vx = 0.0;
@@ -1238,6 +1336,25 @@ pub fn handle_window_message(
     };
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
+    // Rebinding owns mouse messages before map/capture handling, even while
+    // mouse gameplay is disabled. The click must not also reach the game.
+    if REBIND_CAPTURING.load(Ordering::Relaxed) {
+        let vk = match message {
+            wm::WM_LBUTTONDOWN => Some(0x01),
+            wm::WM_RBUTTONDOWN => Some(0x02),
+            wm::WM_MBUTTONDOWN => Some(0x04),
+            wm::WM_XBUTTONDOWN => Some(if (wparam >> 16) as u16 == 2 { 0x06 } else { 0x05 }),
+            wm::WM_MOUSEWHEEL => {
+                let delta = (wparam >> 16) as u16 as i16;
+                if delta == 0 { None } else { Some(if delta > 0 { wheel::UP } else { wheel::DOWN }) }
+            }
+            _ => None,
+        };
+        if let Some(vk) = vk {
+            REBIND_MOUSE_VK.store(vk, Ordering::Relaxed);
+            return true;
+        }
+    }
     if !mnk_enabled() {
         if CAPTURED.load(Ordering::Relaxed) {
             set_capture(hwnd, false);
@@ -1526,6 +1643,8 @@ fn bound_vk_held(keys: &[KeyState], mb: u32, vk: u8) -> bool {
         0x04 => mb & MB_MIDDLE != 0,
         0x05 => mb & MB_X1 != 0,
         0x06 => mb & MB_X2 != 0,
+        wheel::UP => mb & (1 << 5) != 0,
+        wheel::DOWN => mb & (1 << 6) != 0,
         _ => key_held(keys, vk),
     }
 }
@@ -1576,12 +1695,9 @@ fn eval_buttons(
     }
 
     let mouse_claimed = |vk: u8| {
-        cfg.buttons.iter().any(|&(k, _)| k == vk)
-            || cfg.focus_vks.contains(&vk)
+        cfg.bindings_only || cfg.claims(vk)
             || (handbrake_active && cfg.handbrake_vk == vk)
             || (direct_active && cfg.right_stick_mouse_vk == vk)
-            || cfg.left_trigger_vk == vk
-            || cfg.right_trigger_vk == vk
     };
     if mb & MB_MIDDLE != 0 && !mouse_claimed(0x04) {
         buttons |= RIGHT_STICK;
@@ -1617,13 +1733,13 @@ fn apply_driving_overrides(
     // sends A (in `eval_buttons`). In normal driving, LMB fires RB without RMB
     // strobing the LB wheel; in Cinematic Camera, RMB / LMB stay LT / RT so
     // `SPEED 1 / 2 / 3 [RMB] [LMB]` prompts work directly alongside W / S.
-    if cinematic {
-        *left_trigger = (*left_trigger).max(on(cfg.move_down));
-        *right_trigger = (*right_trigger).max(on(cfg.move_up));
+    if cinematic || cfg.bindings_only {
+        *left_trigger = (*left_trigger).max(axis_held(keys, mb, &cfg.move_down));
+        *right_trigger = (*right_trigger).max(axis_held(keys, mb, &cfg.move_up));
     } else {
-        *left_trigger = on(cfg.left_trigger_vk).max(on(cfg.move_down));
-        *right_trigger = on(cfg.right_trigger_vk).max(on(cfg.move_up));
-        if !radial_wheel_active && (mb & MB_LEFT) != 0 {
+        *left_trigger = cfg.left_trigger_vk.iter().copied().filter(|&vk| !is_mouse_vk(vk)).map(on).fold(0.0, f32::max).max(axis_held(keys, mb, &cfg.move_down));
+        *right_trigger = cfg.right_trigger_vk.iter().copied().filter(|&vk| !is_mouse_vk(vk)).map(on).fold(0.0, f32::max).max(axis_held(keys, mb, &cfg.move_up));
+        if !radial_wheel_active && !cfg.claims(0x01) && (mb & MB_LEFT) != 0 {
             *buttons |= RIGHT_SHOULDER;
         }
     }
@@ -1631,15 +1747,12 @@ fn apply_driving_overrides(
 }
 
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
+fn axis_held(keys: &[KeyState], mb: u32, bindings: &[u8]) -> f32 {
+    f32::from(bindings.iter().any(|&vk| bound_vk_held(keys, mb, vk)))
+}
+
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
-    let on = |vk: u8| -> f32 {
-        if key_held(keys, vk) {
-            1.0
-        } else {
-            0.0
-        }
-    };
 
     let direct_active = crate::mousehook::active();
     let captured = CAPTURED.load(Ordering::Relaxed);
@@ -1647,11 +1760,22 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
 
-    let mb = if captured {
+    let mut mb = if captured {
         MOUSE_BUTTONS.load(Ordering::Relaxed)
     } else {
         0
     };
+    let wheel = {
+        let mut held = WHEEL_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+        let wheel = held.get_or_insert_with(wheel::Wheel::default);
+        wheel.scroll(WHEEL_ACCUM.swap(0, Ordering::Relaxed));
+        wheel.poll(super::now() / 1000)
+    };
+    match wheel {
+        Some(wheel::UP) => mb |= 1 << 5,
+        Some(wheel::DOWN) => mb |= 1 << 6,
+        _ => {}
+    }
 
     // Right-Stick mouse hold (default Alt) for carjacking / lockpicking / fishing
     // under `LARP_MOUSE_CAMERA=direct`: temporarily pauses direct camera look and
@@ -1673,29 +1797,12 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
     let mut buttons = eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active);
 
-    let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
-    if wheel > 0 {
-        buttons |= LEFT;
-    } else if wheel < 0 {
-        buttons |= RIGHT;
+    if !cfg.bindings_only && let Some(key) = wheel && !cfg.claims(key) {
+        buttons |= if key == wheel::UP { LEFT } else { RIGHT };
     }
-
-    // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
-    // mouse buttons; the hard LMB/RMB claims only stand while that trigger
-    // is not itself bound to a mouse button, so rebinding a trigger frees
-    // the mouse button it used to own.
-    let bound_trigger = |vk: u8, hard_bit: u32| -> f32 {
-        if bound_vk_held(keys, mb, vk) {
-            1.0
-        } else if !is_mouse_vk(vk) && mb & hard_bit != 0 {
-            1.0
-        } else {
-            0.0
-        }
-    };
-    let mut left_trigger = bound_trigger(cfg.left_trigger_vk, MB_RIGHT);
-    let mut right_trigger = bound_trigger(cfg.right_trigger_vk, MB_LEFT);
-    let mut left_y = on(cfg.move_up) - on(cfg.move_down);
+    let mut left_trigger = cfg.trigger(keys, mb, &cfg.left_trigger_vk, 0x02);
+    let mut right_trigger = cfg.trigger(keys, mb, &cfg.right_trigger_vk, 0x01);
+    let mut left_y = axis_held(keys, mb, &cfg.move_up) - axis_held(keys, mb, &cfg.move_down);
     if driving {
         apply_driving_overrides(
             &cfg,
@@ -1746,14 +1853,14 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // Keyboard arrow-style fallback for right stick (I/J/K/L) normalized to unit circle
     // so diagonal minigame sweeps stay circular instead of sqrt(2) corners.
     if rx == 0.0 && ry == 0.0 {
-        (rx, ry) = normalize_unit_circle(on(b'L') - on(b'J'), on(b'I') - on(b'K'));
+        (rx, ry) = normalize_unit_circle(axis_held(keys, mb, &cfg.look[3]) - axis_held(keys, mb, &cfg.look[2]), axis_held(keys, mb, &cfg.look[0]) - axis_held(keys, mb, &cfg.look[1]));
     }
 
     PadState {
         buttons,
         left_trigger,
         right_trigger,
-        left_x: on(cfg.move_right) - on(cfg.move_left),
+        left_x: axis_held(keys, mb, &cfg.move_right) - axis_held(keys, mb, &cfg.move_left),
         left_y,
         right_x: rx,
         right_y: ry,
@@ -1810,12 +1917,14 @@ mod tests {
                 (b'C', RIGHT_STICK),
             ],
             focus_vks: vec![0x14],
-            left_trigger_vk: b'Z',
-            right_trigger_vk: b'X',
-            move_up: b'W',
-            move_down: b'S',
-            move_left: b'A',
-            move_right: b'D',
+            left_trigger_vk: vec![b'Z'],
+            right_trigger_vk: vec![b'X'],
+            move_up: vec![b'W'],
+            move_down: vec![b'S'],
+            move_left: vec![b'A'],
+            move_right: vec![b'D'],
+            look: [vec![b'I'], vec![b'K'], vec![b'J'], vec![b'L']],
+            bindings_only: false,
             handbrake_vk: 0x20,
             right_stick_mouse_vk: 0x12,
         }
@@ -1848,8 +1957,7 @@ mod tests {
         assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01, b'X']);
         assert_eq!(keys_of(&bound, C::LeftTrigger), vec![0x02, b'Z']);
         assert_eq!(keys_of(&bound, C::LeftStickUp), vec![b'W']);
-        // The mouse is the right stick: no keys, so its prompts stay a stick.
-        assert!(keys_of(&bound, C::RightStickUp).is_empty());
+        assert_eq!(keys_of(&bound, C::RightStickUp), vec![b'I']);
     }
 
     #[test]
@@ -1857,7 +1965,7 @@ mod tests {
         use larp_core::pad::PadControl as C;
         let mut cfg = default_bindings();
         cfg.buttons.push((b'F', Y));
-        cfg.right_trigger_vk = 0x01;
+        cfg.right_trigger_vk = vec![0x01];
         let bound = bound_keys_of(&cfg);
         assert_eq!(keys_of(&bound, C::Y), vec![b'F']);
         assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01]);
@@ -1871,6 +1979,44 @@ mod tests {
         assert_eq!(parse_vk("F5"), Some(0x74));
         assert_eq!(parse_vk("NUM0"), Some(0x60));
         assert_eq!(parse_vk("0x45"), Some(0x45));
+    }
+
+    #[test]
+    fn mouse_rebinds_replace_trigger_fallbacks_and_allow_both_triggers() {
+        let cfg = build_bindings(&parse_ini_text("a = Mouse1\nb = Mouse2\n"));
+        assert_eq!(eval_buttons(&cfg, &[], MB_LEFT | MB_RIGHT, false, false, false), A | B);
+        assert_eq!(cfg.trigger(&[], MB_LEFT, &cfg.right_trigger_vk, 0x01), 0.0);
+        assert_eq!(cfg.trigger(&[], MB_RIGHT, &cfg.left_trigger_vk, 0x02), 0.0);
+        let cfg = build_bindings(&parse_ini_text("lt = Mouse1\nrt = Mouse1\n"));
+        assert_eq!(cfg.trigger(&[], MB_LEFT, &cfg.left_trigger_vk, 0x02), 1.0);
+        assert_eq!(cfg.trigger(&[], MB_LEFT, &cfg.right_trigger_vk, 0x01), 1.0);
+    }
+
+    #[test]
+    fn darner_axes_accept_multiple_keys_and_wheel_bindings() {
+        let cfg = build_bindings(&parse_ini_text("MoveUp = W, Up\nLookLeft = J, Mouse4\nLT = Z, WheelDown\nA = WheelUp\n"));
+        assert_eq!(axis_held(&[ks(0x26)], 0, &cfg.move_up), 1.0);
+        assert_eq!(axis_held(&[], MB_X1, &cfg.look[2]), 1.0);
+        assert_eq!(eval_buttons(&cfg, &[], MB_X1, false, false, false), 0);
+        assert_eq!(cfg.trigger(&[], 1 << 6, &cfg.left_trigger_vk, 0x02), 1.0);
+        assert_eq!(eval_buttons(&cfg, &[], 1 << 5, false, false, false), A);
+        assert!(cfg.claims(wheel::UP));
+        assert_eq!(parse_vk(&vk_name(wheel::DOWN)), Some(wheel::DOWN));
+    }
+
+    #[test]
+    fn darner_preset_preserves_user_options_and_removes_implicit_shortcuts() {
+        let original = "# personal\nsensitivity = 2.75\ninvert_y = 1\nvehicle_auto_center = auto\ndirect_camera = 1\n";
+        let text = darner_preset(original);
+        assert!(text.starts_with(original));
+        let cfg = build_bindings(&parse_ini_text(&text));
+        assert!(cfg.bindings_only);
+        assert_eq!(cfg.right_trigger_vk, vec![0x01]);
+        assert_eq!(cfg.left_trigger_vk, vec![0x02]);
+        assert_eq!(eval_buttons(&cfg, &[ks(b'1'), ks(b'M'), ks(b'E')], MB_X1, false, false, false), 0);
+        assert_eq!(eval_buttons(&cfg, &[ks(0x10), ks(0x0D)], 0, false, false, false), A);
+        assert_eq!(eval_buttons(&cfg, &[], MB_MIDDLE, false, false, false), RIGHT_STICK);
+        assert!(cfg.look.iter().all(Vec::is_empty));
     }
 
     #[test]
@@ -1905,7 +2051,7 @@ mod tests {
         let b = build_bindings(&map);
         assert!(!b.buttons.iter().any(|&(_, bit)| bit == X));
         assert!(!b.buttons.iter().any(|&(vk, bit)| bit == A && vk == 0x10));
-        assert_eq!(b.right_trigger_vk, 0);
+        assert!(b.right_trigger_vk.is_empty());
     }
 
     #[test]
@@ -1940,7 +2086,7 @@ mod tests {
         // `rt = Mouse4`: Mouse4 is claimed by the trigger, no LB fallback.
         let map = parse_ini_text("rt = Mouse4\n");
         let b = build_bindings(&map);
-        assert_eq!(b.right_trigger_vk, 0x05);
+        assert_eq!(b.right_trigger_vk, vec![0x05]);
         assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), 0);
     }
 
