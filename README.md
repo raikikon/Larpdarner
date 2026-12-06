@@ -32,6 +32,11 @@ See [controls and input](docs/controls-and-input.md) and the
 
 ## Build and run this fork
 
+**Windows download:** [v0.1.0 update ZIP](https://github.com/raikikon/Larpdarner/releases/download/v0.1.0/Larpdarner-v0.1.0-windows-x64-UPDATE.zip)
+([installation instructions](docs/windows-release.md)). This update installs
+over a configured upstream FULL package. The ZIP and SHA-256 checksum are also
+committed in [`releases/`](releases/).
+
 On Windows with the upstream Rust/C++ build prerequisites installed:
 
 ```powershell
